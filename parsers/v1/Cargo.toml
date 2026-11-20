@@ -40,3 +40,6 @@ aho-corasick.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
+# Independent Draft 7 validator for the schema-repair tests (already in Cargo.lock
+# through dynamo-protocols' dev-dependencies). Not a runtime dependency.
+jsonschema = { version = "0.29", default-features = false }

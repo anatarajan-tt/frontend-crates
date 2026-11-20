@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::super::ToolDefinition;
 use super::super::config::Glm47ParserConfig;
+use super::super::schema_repair;
 use super::OrderedArguments;
 use super::parsed_value::{ParsedValue, coerce_integer_literal};
 use super::response::{CalledFunction, ToolCallResponse, ToolCallType};
@@ -1221,6 +1222,9 @@ fn parse_tool_call_block(
     );
 
     let regex = Regex::new(&pattern)?;
+    let repair_mode = schema_repair::effective_mode();
+    // The model's text per argument, kept only when schema repair is on.
+    let mut raw_values: Vec<&str> = Vec::new();
 
     for cap in regex.captures_iter(args_section) {
         let key = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
@@ -1232,10 +1236,18 @@ fn parse_tool_call_block(
             let json_value = coerce_value(&hint.text, hint.schema_type);
 
             match argument_indices.get(key).copied() {
-                Some(index) => arguments[index].1 = json_value,
+                Some(index) => {
+                    arguments[index].1 = json_value;
+                    if repair_mode != schema_repair::Mode::Off {
+                        raw_values[index] = raw_value;
+                    }
+                }
                 None => {
                     argument_indices.insert(key, arguments.len());
                     arguments.push((key.to_string(), json_value));
+                    if repair_mode != schema_repair::Mode::Off {
+                        raw_values.push(raw_value);
+                    }
                 }
             }
         }
@@ -1251,14 +1263,86 @@ fn parse_tool_call_block(
     // Calls to functions outside the request's tools list are dropped by the caller,
     // try_tool_call_parse_glm47 (see drop_calls_to_unknown_tools).
 
+    let id = Uuid::new_v4().to_string();
+    let mut arguments_json = serde_json::to_string(&OrderedArguments(&arguments))?;
+
+    // Schema validation and repair (off unless DYN_GLM47_SCHEMA_REPAIR is set).
+    // With the mode off nothing above or below this block changes.
+    if repair_mode != schema_repair::Mode::Off
+        && let Some(tool) = tools.and_then(|tools| tools.iter().find(|t| t.name == function_name))
+    {
+        let outcome = match tool.parameters.as_ref() {
+            None => schema_repair::Outcome::UNCHECKED,
+            Some(schema) => {
+                let mut pairs = Vec::with_capacity(arguments.len());
+                for (index, (key, value)) in arguments.iter().enumerate() {
+                    pairs.push(schema_repair::ArgumentPair {
+                        key: key.clone(),
+                        // Keys added by fill_required_nullable have no text.
+                        raw: raw_values.get(index).map(|raw| raw.to_string()),
+                        parsed_json: serde_json::to_string(value)?,
+                        emitted_today: true,
+                    });
+                }
+                lenient_only_pairs(args_section, config, tools, &function_name, &mut pairs)?;
+                let processed = schema_repair::process(repair_mode, schema, &pairs);
+                if let Some(repaired) = processed.arguments {
+                    arguments_json = repaired;
+                }
+                processed.outcome
+            }
+        };
+        schema_repair::register(&id, outcome);
+    }
+
     Ok(ToolCallResponse {
-        id: Uuid::new_v4().to_string(),
+        id,
         tp: ToolCallType::Function,
         function: CalledFunction {
             name: function_name,
-            arguments: serde_json::to_string(&OrderedArguments(&arguments))?,
+            arguments: arguments_json,
         },
     })
+}
+
+/// Argument pairs the strict wire pattern skips because whitespace separates
+/// `</arg_key>` from `<arg_value>`. Today's output omits them; schema repair may
+/// restore one when the repaired arguments then validate. Each pair carries the
+/// value today's coercion would give it.
+fn lenient_only_pairs(
+    args_section: &str,
+    config: &Glm47ParserConfig,
+    tools: Option<&[ToolDefinition]>,
+    function_name: &str,
+    pairs: &mut Vec<schema_repair::ArgumentPair>,
+) -> anyhow::Result<()> {
+    if !args_section.contains(config.arg_key_start.as_str()) {
+        return Ok(());
+    }
+    let pattern = format!(
+        r"(?s){}([^<]+){}\s+{}(.*?){}",
+        regex::escape(&config.arg_key_start),
+        regex::escape(&config.arg_key_end),
+        regex::escape(&config.arg_value_start),
+        regex::escape(&config.arg_value_end)
+    );
+    let regex = Regex::new(&pattern)?;
+    for cap in regex.captures_iter(args_section) {
+        let key = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let raw_value = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        if key.is_empty() || pairs.iter().any(|pair| pair.key == key) {
+            continue;
+        }
+        let hint = resolve_argument(tools, function_name, key, raw_value);
+        let value = coerce_value(&hint.text, hint.schema_type);
+        pairs.push(schema_repair::ArgumentPair {
+            key: key.to_string(),
+            raw: Some(raw_value.to_string()),
+            parsed_json: serde_json::to_string(&value)?,
+            emitted_today: false,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

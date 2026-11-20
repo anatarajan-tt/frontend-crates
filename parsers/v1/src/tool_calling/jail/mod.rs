@@ -2580,6 +2580,9 @@ impl JailedStream {
                         let tool_call_chunks: Vec<ChatCompletionMessageToolCallChunk> = tool_calls
                             .into_iter()
                             .enumerate()
+                            .inspect(|(_, tool_call)| {
+                                crate::tool_calling::schema_repair::record_emitted(&tool_call.id)
+                            })
                             .map(|(idx, tool_call)| ChatCompletionMessageToolCallChunk {
                                 index: (tool_call_offset + idx) as u32,
                                 id: Some(tool_call.id),
@@ -2789,6 +2792,7 @@ impl JailedStream {
                         native_content = normal_text;
                     }
                     tool_call_chunks.extend(tool_calls.into_iter().enumerate().map(|(idx, tc)| {
+                        crate::tool_calling::schema_repair::record_emitted(&tc.id);
                         ChatCompletionMessageToolCallChunk {
                             index: idx as u32,
                             id: Some(tc.id),
