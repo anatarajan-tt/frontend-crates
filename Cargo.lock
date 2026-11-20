@@ -1182,6 +1182,7 @@ dependencies = [
  "async-stream",
  "dynamo-protocols",
  "futures",
+ "jsonschema",
  "num-traits",
  "openai-harmony",
  "percent-encoding",

@@ -85,7 +85,13 @@ fn fixed(parameters: Value, message: &str, before: Value, after: Value, kind: Re
     assert_eq!(observed.text, off.text, "observe never changes arguments");
     let outcome = observed.outcome.expect("observe registers an outcome");
     assert!(
-        matches!(outcome.status, SchemaStatus::Invalid { repairable: true, .. }),
+        matches!(
+            outcome.status,
+            SchemaStatus::Invalid {
+                repairable: true,
+                ..
+            }
+        ),
         "observe: {outcome:?}"
     );
 
@@ -227,7 +233,15 @@ fn empty_text_for_an_optional_typed_parameter_is_left_out() {
     );
     fixed(
         schema,
-        &wire("t", &[("path", "a.txt"), ("limit", ""), ("flags", ""), ("opts", "")]),
+        &wire(
+            "t",
+            &[
+                ("path", "a.txt"),
+                ("limit", ""),
+                ("flags", ""),
+                ("opts", ""),
+            ],
+        ),
         json!({"path": "a.txt", "limit": "", "flags": [""], "opts": ""}),
         json!({"path": "a.txt"}),
         RepairKind::DroppedEmptyOptional,
@@ -283,7 +297,10 @@ fn openapi_nullable_is_not_draft7_null() {
 #[test]
 fn comma_separated_numbers_for_an_integer_array() {
     fixed(
-        object(json!({"ids": {"type": "array", "items": {"type": "integer"}}}), &["ids"]),
+        object(
+            json!({"ids": {"type": "array", "items": {"type": "integer"}}}),
+            &["ids"],
+        ),
         &wire("t", &[("ids", "1, 2, 3")]),
         json!({"ids": ["1", "2", "3"]}),
         json!({"ids": [1, 2, 3]}),
@@ -313,7 +330,10 @@ fn python_style_list_of_objects_is_comma_split_today() {
         todo_schema(),
         &wire(
             "t",
-            &[("todos", "[{'content': 'a, b', 'status': 'pending'}, {'content': 'c', 'status': 'completed', 'priority': 2,},]")],
+            &[(
+                "todos",
+                "[{'content': 'a, b', 'status': 'pending'}, {'content': 'c', 'status': 'completed', 'priority': 2,},]",
+            )],
         ),
         json!({"todos": [
             "[{'content': 'a", "b'", "'status': 'pending'}", "{'content': 'c'",
@@ -330,7 +350,10 @@ fn python_style_list_of_objects_is_comma_split_today() {
 #[test]
 fn double_encoded_array() {
     fixed(
-        object(json!({"ids": {"type": "array", "items": {"type": "integer"}}}), &["ids"]),
+        object(
+            json!({"ids": {"type": "array", "items": {"type": "integer"}}}),
+            &["ids"],
+        ),
         &wire("t", &[("ids", r#""[1, 2]""#)]),
         json!({"ids": "[1, 2]"}),
         json!({"ids": [1, 2]}),
@@ -341,7 +364,10 @@ fn double_encoded_array() {
 #[test]
 fn code_fenced_array() {
     fixed(
-        object(json!({"ids": {"type": "array", "items": {"type": "integer"}}}), &["ids"]),
+        object(
+            json!({"ids": {"type": "array", "items": {"type": "integer"}}}),
+            &["ids"],
+        ),
         &wire("t", &[("ids", "```json\n[1, 2]\n```")]),
         json!({"ids": ["```json\n[1", "2]\n```"]}),
         json!({"ids": [1, 2]}),
@@ -353,7 +379,10 @@ fn code_fenced_array() {
 fn single_object_for_an_array_of_objects() {
     fixed(
         todo_schema(),
-        &wire("t", &[("todos", r#"{"content": "a", "status": "pending"}"#)]),
+        &wire(
+            "t",
+            &[("todos", r#"{"content": "a", "status": "pending"}"#)],
+        ),
         json!({"todos": {"content": "a", "status": "pending"}}),
         json!({"todos": [{"content": "a", "status": "pending"}]}),
         RepairKind::ArrayWrapped,
@@ -366,7 +395,10 @@ fn array_items_with_wrong_scalar_types_and_enum_case() {
         todo_schema(),
         &wire(
             "t",
-            &[("todos", r#"[{"content": "a", "status": "Pending", "priority": "1"}]"#)],
+            &[(
+                "todos",
+                r#"[{"content": "a", "status": "Pending", "priority": "1"}]"#,
+            )],
         ),
         json!({"todos": [{"content": "a", "status": "Pending", "priority": "1"}]}),
         json!({"todos": [{"content": "a", "status": "pending", "priority": 1}]}),
@@ -379,7 +411,10 @@ fn truncated_array_json_stays_invalid() {
     // Unbalanced JSON is not completed: that would invent content.
     unfixed(
         todo_schema(),
-        &wire("t", &[("todos", r#"[{"content": "a", "status": "pending"}"#)]),
+        &wire(
+            "t",
+            &[("todos", r#"[{"content": "a", "status": "pending"}"#)],
+        ),
         json!({"todos": [r#"[{"content": "a""#, r#""status": "pending"}"#]}),
         ErrorClass::Type,
     );
@@ -407,7 +442,10 @@ fn options_schema() -> Value {
 fn python_style_dict_stays_a_string_today() {
     fixed(
         options_schema(),
-        &wire("t", &[("options", "{'limit': 10, 'recursive': True, 'tag': None}")]),
+        &wire(
+            "t",
+            &[("options", "{'limit': 10, 'recursive': True, 'tag': None}")],
+        ),
         json!({"options": "{'limit': 10, 'recursive': True, 'tag': None}"}),
         json!({"options": {"limit": 10, "recursive": true}}),
         RepairKind::LenientJson,
@@ -431,7 +469,10 @@ fn nested_members_are_not_coerced_today() {
         options_schema(),
         &wire(
             "t",
-            &[("options", r#"{"limit": "10", "recursive": "true", "mode": "FAST", "tag": 7}"#)],
+            &[(
+                "options",
+                r#"{"limit": "10", "recursive": "true", "mode": "FAST", "tag": 7}"#,
+            )],
         ),
         json!({"options": {"limit": "10", "recursive": "true", "mode": "FAST", "tag": 7}}),
         json!({"options": {"limit": 10, "recursive": true, "mode": "fast", "tag": "7"}}),
@@ -464,10 +505,22 @@ fn object_schema_reached_through_a_ref_and_any_of() {
 
 #[test]
 fn enum_member_with_wrong_case_quotes_or_padding() {
-    let schema = object(json!({"method": {"type": "string", "enum": ["GET", "POST"]}}), &["method"]);
+    let schema = object(
+        json!({"method": {"type": "string", "enum": ["GET", "POST"]}}),
+        &["method"],
+    );
     for raw in ["get", "\"GET\"", " GET\n", "'post'"] {
-        let expected = if raw.to_ascii_lowercase().contains("get") { "GET" } else { "POST" };
-        let today = parse(Mode::Off, &tool(schema.clone()), &wire("t", &[("method", raw)])).value;
+        let expected = if raw.to_ascii_lowercase().contains("get") {
+            "GET"
+        } else {
+            "POST"
+        };
+        let today = parse(
+            Mode::Off,
+            &tool(schema.clone()),
+            &wire("t", &[("method", raw)]),
+        )
+        .value;
         fixed(
             schema.clone(),
             &wire("t", &[("method", raw)]),
@@ -481,7 +534,10 @@ fn enum_member_with_wrong_case_quotes_or_padding() {
 #[test]
 fn enum_value_matching_no_member_stays_invalid() {
     unfixed(
-        object(json!({"method": {"type": "string", "enum": ["GET", "POST"]}}), &["method"]),
+        object(
+            json!({"method": {"type": "string", "enum": ["GET", "POST"]}}),
+            &["method"],
+        ),
         &wire("t", &[("method", "FETCH")]),
         json!({"method": "FETCH"}),
         ErrorClass::Enum,
@@ -504,7 +560,12 @@ fn string_values_are_never_converted() {
     );
     let message = wire(
         "t",
-        &[("a", "123"), ("b", "{\"k\": [1, 2]}"), ("c", "null"), ("d", "  padded\n")],
+        &[
+            ("a", "123"),
+            ("b", "{\"k\": [1, 2]}"),
+            ("c", "null"),
+            ("d", "  padded\n"),
+        ],
     );
     let off = parse(Mode::Off, &tool(schema.clone()), &message);
     assert_eq!(
@@ -522,7 +583,10 @@ fn string_values_are_never_converted() {
 #[test]
 fn string_constraints_stay_invalid() {
     unfixed(
-        object(json!({"id": {"type": "string", "pattern": "^[a-z]+$", "maxLength": 4}}), &["id"]),
+        object(
+            json!({"id": {"type": "string", "pattern": "^[a-z]+$", "maxLength": 4}}),
+            &["id"],
+        ),
         &wire("t", &[("id", "ABC")]),
         json!({"id": "ABC"}),
         ErrorClass::StringConstraint,
@@ -533,7 +597,10 @@ fn string_constraints_stay_invalid() {
 
 #[test]
 fn whitespace_between_key_and_value_markers_drops_the_pair_today() {
-    let schema = object(json!({"path": {"type": "string"}, "limit": {"type": "integer"}}), &["path", "limit"]);
+    let schema = object(
+        json!({"path": {"type": "string"}, "limit": {"type": "integer"}}),
+        &["path", "limit"],
+    );
     let message = "<tool_call>t\n<arg_key>path</arg_key>\n<arg_value>a.txt</arg_value>\n<arg_key>limit</arg_key>\n<arg_value>5</arg_value>\n</tool_call>";
     fixed(
         schema,
@@ -547,7 +614,10 @@ fn whitespace_between_key_and_value_markers_drops_the_pair_today() {
 #[test]
 fn missing_required_argument_is_never_invented() {
     unfixed(
-        object(json!({"path": {"type": "string"}, "limit": {"type": "integer"}}), &["path", "limit"]),
+        object(
+            json!({"path": {"type": "string"}, "limit": {"type": "integer"}}),
+            &["path", "limit"],
+        ),
         &wire("t", &[("path", "a.txt")]),
         json!({"path": "a.txt"}),
         ErrorClass::Required,
@@ -561,7 +631,10 @@ fn extra_argument_is_dropped_only_in_drop_extra_mode() {
     let tools = tool(schema.clone());
     let message = wire("t", &[("path", "a.txt"), ("explanation", "reading it")]);
     let off = parse(Mode::Off, &tools, &message);
-    assert_eq!(off.value, json!({"path": "a.txt", "explanation": "reading it"}));
+    assert_eq!(
+        off.value,
+        json!({"path": "a.txt", "explanation": "reading it"})
+    );
     assert!(!oracle_valid(&schema, &off.value));
 
     for mode in [Mode::Observe, Mode::Repair] {
@@ -596,7 +669,10 @@ fn misnamed_required_argument_is_not_dropped_into_a_valid_looking_call() {
     assert_eq!(parsed.text, off.text);
     assert!(matches!(
         parsed.outcome.unwrap().status,
-        SchemaStatus::Invalid { repairable: false, .. }
+        SchemaStatus::Invalid {
+            repairable: false,
+            ..
+        }
     ));
 }
 
@@ -604,13 +680,22 @@ fn misnamed_required_argument_is_not_dropped_into_a_valid_looking_call() {
 fn duplicate_keys_keep_the_last_value_in_every_mode() {
     let schema = object(json!({"n": {"type": "integer"}}), &["n"]);
     let message = wire("t", &[("n", "1"), ("n", "2.0")]);
-    assert_eq!(parse(Mode::Off, &tool(schema.clone()), &message).value, json!({"n": "2.0"}));
-    assert_eq!(parse(Mode::Repair, &tool(schema), &message).value, json!({"n": 2}));
+    assert_eq!(
+        parse(Mode::Off, &tool(schema.clone()), &message).value,
+        json!({"n": "2.0"})
+    );
+    assert_eq!(
+        parse(Mode::Repair, &tool(schema), &message).value,
+        json!({"n": 2})
+    );
 }
 
 #[test]
 fn one_unrepairable_argument_leaves_the_whole_call_as_parsed() {
-    let schema = object(json!({"n": {"type": "integer"}, "m": {"type": "integer"}}), &["n", "m"]);
+    let schema = object(
+        json!({"n": {"type": "integer"}, "m": {"type": "integer"}}),
+        &["n", "m"],
+    );
     let tools = tool(schema);
     let message = wire("t", &[("n", "5.0"), ("m", "many")]);
     let off = parse(Mode::Off, &tools, &message);
@@ -627,7 +712,11 @@ fn key_order_and_untouched_values_are_preserved() {
     );
     let message = wire(
         "t",
-        &[("s", "x"), ("big", "123456789012345678901234567890"), ("n", "4.0")],
+        &[
+            ("s", "x"),
+            ("big", "123456789012345678901234567890"),
+            ("n", "4.0"),
+        ],
     );
     let repaired = parse(Mode::Repair, &tool(schema), &message);
     assert_eq!(
@@ -647,7 +736,10 @@ fn tools_without_a_schema_and_unsupported_schemas_are_unchecked() {
     let parsed = parse(Mode::Repair, &no_schema, &message);
     assert_eq!(parsed.outcome.unwrap().status, SchemaStatus::Unchecked);
 
-    let remote = object(json!({"n": {"$ref": "https://example.com/schema.json"}}), &["n"]);
+    let remote = object(
+        json!({"n": {"$ref": "https://example.com/schema.json"}}),
+        &["n"],
+    );
     let off = parse(Mode::Off, &tool(remote.clone()), &message);
     let parsed = parse(Mode::Repair, &tool(remote), &message);
     assert_eq!(parsed.text, off.text);
@@ -690,7 +782,10 @@ fn counter(name: &str, label: (&str, &str), also: Option<(&str, &str)>) -> u64 {
 #[test]
 fn counters_follow_emitted_calls_not_parses() {
     let _guard = COUNTER_LOCK.lock().unwrap();
-    let schema = object(json!({"n": {"type": "integer"}, "m": {"type": "integer"}}), &["n"]);
+    let schema = object(
+        json!({"n": {"type": "integer"}, "m": {"type": "integer"}}),
+        &["n"],
+    );
     let tools = tool(schema);
     let emitted = |status| counter(METRIC_EMITTED, ("schema", status), None);
     let before = (
@@ -698,8 +793,16 @@ fn counters_follow_emitted_calls_not_parses() {
         emitted("repaired"),
         emitted("invalid"),
         emitted("invalid_repairable"),
-        counter(METRIC_REPAIRS, ("kind", "scalar_coerced"), Some(("applied", "true"))),
-        counter(METRIC_REPAIRS, ("kind", "scalar_coerced"), Some(("applied", "false"))),
+        counter(
+            METRIC_REPAIRS,
+            ("kind", "scalar_coerced"),
+            Some(("applied", "true")),
+        ),
+        counter(
+            METRIC_REPAIRS,
+            ("kind", "scalar_coerced"),
+            Some(("applied", "false")),
+        ),
         counter(METRIC_INVALID, ("error_class", "type"), None),
     );
 
@@ -729,14 +832,25 @@ fn counters_follow_emitted_calls_not_parses() {
     assert_eq!(emitted("invalid") - before.2, 1);
     assert_eq!(emitted("invalid_repairable") - before.3, 1);
     assert_eq!(
-        counter(METRIC_REPAIRS, ("kind", "scalar_coerced"), Some(("applied", "true"))) - before.4,
+        counter(
+            METRIC_REPAIRS,
+            ("kind", "scalar_coerced"),
+            Some(("applied", "true"))
+        ) - before.4,
         1
     );
     assert_eq!(
-        counter(METRIC_REPAIRS, ("kind", "scalar_coerced"), Some(("applied", "false"))) - before.5,
+        counter(
+            METRIC_REPAIRS,
+            ("kind", "scalar_coerced"),
+            Some(("applied", "false"))
+        ) - before.5,
         1
     );
-    assert_eq!(counter(METRIC_INVALID, ("error_class", "type"), None) - before.6, 2);
+    assert_eq!(
+        counter(METRIC_INVALID, ("error_class", "type"), None) - before.6,
+        2
+    );
 
     let text = schema_repair::render_prometheus_text();
     assert!(text.contains("# TYPE dynamo_frontend_tool_calls_emitted_total counter"));
@@ -774,12 +888,40 @@ fn in_crate_validator_agrees_with_the_draft7_oracle() {
         json!(false),
     ];
     let instances = [
-        json!(null), json!(true), json!(0), json!(1), json!(1.0), json!(1.5), json!(2), json!(4),
-        json!(5), json!(12), json!(""), json!("a"), json!("ab"), json!("abcde"), json!("x"),
-        json!([]), json!([1]), json!([1, 1]), json!([1, "a"]), json!([1, "a", 2]), json!(["x"]),
-        json!([1, 2, 3, 4]), json!({}), json!({"a": 1}), json!({"a": "1"}), json!({"a": 1, "b": 2}),
-        json!({"x_1": true}), json!({"x_1": 1}), json!({"k": 1}), json!({"k": "v"}), json!({"c": 1}),
-        json!({"c": 1, "d": 2}), json!({"A": 1}), json!({"a": 1, "b": 2, "c": 3}),
+        json!(null),
+        json!(true),
+        json!(0),
+        json!(1),
+        json!(1.0),
+        json!(1.5),
+        json!(2),
+        json!(4),
+        json!(5),
+        json!(12),
+        json!(""),
+        json!("a"),
+        json!("ab"),
+        json!("abcde"),
+        json!("x"),
+        json!([]),
+        json!([1]),
+        json!([1, 1]),
+        json!([1, "a"]),
+        json!([1, "a", 2]),
+        json!(["x"]),
+        json!([1, 2, 3, 4]),
+        json!({}),
+        json!({"a": 1}),
+        json!({"a": "1"}),
+        json!({"a": 1, "b": 2}),
+        json!({"x_1": true}),
+        json!({"x_1": 1}),
+        json!({"k": 1}),
+        json!({"k": "v"}),
+        json!({"c": 1}),
+        json!({"c": 1, "d": 2}),
+        json!({"A": 1}),
+        json!({"a": 1, "b": 2, "c": 3}),
     ];
     let mut compared = 0;
     for schema in &schemas {

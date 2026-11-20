@@ -299,10 +299,7 @@ pub enum SchemaStatus {
     Repaired,
     /// Invalid, emitted unchanged. `repairable` is true when a repair that
     /// validates exists but the mode (`observe`) did not apply it.
-    Invalid {
-        class: ErrorClass,
-        repairable: bool,
-    },
+    Invalid { class: ErrorClass, repairable: bool },
     /// No schema for the tool, or a schema this validator cannot evaluate.
     Unchecked,
 }
@@ -414,9 +411,10 @@ pub(crate) fn process(mode: Mode, schema: &Value, pairs: &[ArgumentPair]) -> Pro
         Verdict::Invalid(class) => class,
     };
     let allow_drop_extra = mode == Mode::RepairDropExtra;
-    let repaired = repair::repair_arguments(schema, entries, allow_drop_extra).filter(
-        |(entries, _)| draft7::validate(schema, schema, &repair::to_object(entries.iter())).is_valid(),
-    );
+    let repaired =
+        repair::repair_arguments(schema, entries, allow_drop_extra).filter(|(entries, _)| {
+            draft7::validate(schema, schema, &repair::to_object(entries.iter())).is_valid()
+        });
     match repaired {
         Some((entries, kinds)) if mode != Mode::Observe => Processed {
             arguments: Some(repair::serialize(&entries, pairs)),
@@ -480,7 +478,9 @@ pub(crate) fn register(id: &str, outcome: Outcome) {
 /// The outcome registered for a parsed call id, if it is still pending.
 pub fn pending_outcome(id: &str) -> Option<Outcome> {
     let guard = PENDING.lock().unwrap_or_else(|poison| poison.into_inner());
-    guard.as_ref().and_then(|pending| pending.by_id.get(id).copied())
+    guard
+        .as_ref()
+        .and_then(|pending| pending.by_id.get(id).copied())
 }
 
 /// Count a call at the point it is emitted to the client. A call with no

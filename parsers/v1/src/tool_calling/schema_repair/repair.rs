@@ -218,7 +218,12 @@ fn repair_value(
         return Some(found);
     }
     for keyword in ["anyOf", "oneOf"] {
-        for branch in object.get(keyword).and_then(Value::as_array).into_iter().flatten() {
+        for branch in object
+            .get(keyword)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             if let Some(found) = accept(repair_value(ctx, branch, value, depth + 1)) {
                 return Some(found);
             }
@@ -514,9 +519,9 @@ fn repair_items(
     let mut out = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let item_schema = match schema.get("items") {
-            Some(Value::Array(positional)) => {
-                positional.get(index).or_else(|| schema.get("additionalItems"))
-            }
+            Some(Value::Array(positional)) => positional
+                .get(index)
+                .or_else(|| schema.get("additionalItems")),
             other => other,
         };
         match item_schema {

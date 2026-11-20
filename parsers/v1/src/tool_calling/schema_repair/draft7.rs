@@ -126,9 +126,10 @@ fn check(
     if let Some(ty) = object.get("type") {
         let ok = match ty {
             Value::String(name) => type_matches(name, instance),
-            Value::Array(names) => names
-                .iter()
-                .any(|name| name.as_str().is_some_and(|name| type_matches(name, instance))),
+            Value::Array(names) => names.iter().any(|name| {
+                name.as_str()
+                    .is_some_and(|name| type_matches(name, instance))
+            }),
             _ => return Err(Fail::Unknown),
         };
         if !ok {
