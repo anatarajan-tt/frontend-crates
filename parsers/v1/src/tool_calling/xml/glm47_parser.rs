@@ -1170,6 +1170,151 @@ pub(crate) fn fill_required_nullable(schema: &Value, arguments: &mut Vec<(String
 
 /// Parse a single GLM-4.7 tool call block
 /// Format: <tool_call>function_name<arg_key>key1</arg_key><arg_value>value1</arg_value>...</tool_call>
+/// Undo a swallowed argument pair.
+///
+/// The model sometimes drops an argument's closing `</arg_value>`, or writes `</arg_key>` in its place. The pair
+/// pattern matches a value lazily up to the next `</arg_value>`, so the value then runs on through the NEXT pair:
+///
+/// ```text
+/// <arg_key>todos</arg_key><arg_value>[{"a":1}]<arg_key>opts</arg_key><arg_value>{"x":1}</arg_value>
+///                                     ^^^^^^^^^ captured as the value of `todos`, up to here ^^^^^^^
+/// ```
+///
+/// `todos` then arrives as one string holding markup, and `opts` is lost. Both intended values are intact in the
+/// text, so the pair is split back out. Returns the pairs in order; a single element means nothing was split.
+///
+/// Markup can legitimately appear in a value as text (a string argument quoting GLM's own format, or a string
+/// inside a JSON array or object), so the split is made only where the text cannot be one value:
+/// - the tool's root `properties` declares the parameter with an unconditional `type` that leaves no room for a
+///   string, at the top level or as an array item (`proves_no_string`), so the value has to be JSON and the
+///   parser's own fallbacks (a bare string, an array of comma-split strings) could never satisfy the schema;
+/// - the captured text as a whole is not well-formed JSON;
+/// - the text BEFORE the header is, by itself, a complete well-formed JSON value of one of the declared types.
+///   A header inside a JSON string fails this, because the text before it is an unfinished value, and the search
+///   moves on to the next header.
+///
+/// Everything else is left exactly as before: string, string-admitting, untyped and undeclared parameters, a
+/// parameter typed only through `$ref`, `anyOf`/`oneOf`/`allOf`, `not` or `if`/`then`/`else`, and arrays whose
+/// items may be strings. There the text may be exactly what the model meant, and declining is the safe answer.
+/// The type check is on JSON types only; it does not evaluate `enum`, ranges or other keywords.
+fn split_swallowed_pairs<'a>(
+    key: &'a str,
+    raw: &'a str,
+    header: &Regex,
+    tools: Option<&[ToolDefinition]>,
+    function_name: &str,
+) -> Vec<(&'a str, &'a str)> {
+    let mut pairs: Vec<(&'a str, &'a str)> = Vec::new();
+    let Some(schema) = tools
+        .and_then(|tools| tools.iter().find(|t| t.name == function_name))
+        .and_then(|tool| tool.parameters.as_ref())
+    else {
+        return vec![(key, raw)];
+    };
+    let (mut key, mut raw) = (key, raw);
+    let mut from = 0;
+    while let Some(cap) = header.captures_at(raw, from) {
+        let (Some(whole), Some(next)) = (cap.get(0), cap.get(1)) else {
+            break;
+        };
+        let next_key = next.as_str().trim();
+        let prefix = &raw[..whole.start()];
+        if !next_key.is_empty() && value_ends_before_header(schema, key, raw, prefix) {
+            pairs.push((key, prefix));
+            key = next_key;
+            raw = &raw[whole.end()..];
+            from = 0;
+        } else {
+            // Literal text that only looks like a header: leave it in the value and keep looking after it.
+            from = whole.end();
+        }
+    }
+    pairs.push((key, raw));
+    pairs
+}
+
+/// Whether `prefix` is the whole intended value of `key` and the rest of `raw` is a swallowed pair. See
+/// `split_swallowed_pairs` for the three conditions.
+fn value_ends_before_header(schema: &Value, key: &str, raw: &str, prefix: &str) -> bool {
+    // Before draft 2019-09 a `$ref` makes its sibling keywords inert, so a `type` beside one proves nothing. The
+    // dialect is not inferred here: any `$ref` on the path (root, parameter, items) simply declines.
+    if schema.get("$ref").is_some() {
+        return false;
+    }
+    let Some(param) = schema
+        .get("properties")
+        .and_then(|properties| properties.get(key))
+    else {
+        return false;
+    };
+    if !proves_no_string(param, 0) {
+        return false;
+    }
+    if serde_json::from_str::<Value>(raw.trim()).is_ok() {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(prefix.trim()) else {
+        return false;
+    };
+    let admitted = |name: &str| declared_types(param).is_some_and(|types| types.contains(&name));
+    match &value {
+        Value::String(_) => false,
+        Value::Array(_) => admitted("array"),
+        Value::Object(_) => admitted("object"),
+        Value::Bool(_) => admitted("boolean"),
+        Value::Null => admitted("null"),
+        Value::Number(n) => {
+            admitted("number") || ((n.is_i64() || n.is_u64()) && admitted("integer"))
+        }
+    }
+}
+
+/// The schema's own `type` keyword as a list of names: a single name or an array of names. `None` when the keyword
+/// is absent or malformed (not a name, an unknown name, a repeated name), and when the schema carries a `$ref`,
+/// beside which older dialects ignore `type`.
+fn declared_types(schema: &Value) -> Option<Vec<&str>> {
+    const KNOWN: [&str; 7] = [
+        "array", "boolean", "integer", "null", "number", "object", "string",
+    ];
+    if schema.get("$ref").is_some() {
+        return None;
+    }
+    let names: Vec<&str> = match schema.get("type")? {
+        Value::String(name) => vec![name.as_str()],
+        Value::Array(names) => names.iter().map(Value::as_str).collect::<Option<_>>()?,
+        _ => return None,
+    };
+    let valid = names
+        .iter()
+        .enumerate()
+        .all(|(at, name)| KNOWN.contains(name) && !names[..at].contains(name));
+    valid.then_some(names)
+}
+
+/// A conservative proof that no JSON string can satisfy `schema`, neither as the value itself nor as an item of
+/// an array value: the `type` keyword is present, lists no `string`, and when it lists `array` the `items` schema
+/// passes the same test. Anything this cannot prove from `type` and `items` alone is answered `false`, as is any
+/// schema with a `$ref` (see `declared_types`).
+fn proves_no_string(schema: &Value, depth: usize) -> bool {
+    const MAX_ITEM_DEPTH: usize = 8;
+    let Some(types) = declared_types(schema) else {
+        return false;
+    };
+    if types.is_empty() || types.contains(&"string") {
+        return false;
+    }
+    if types.contains(&"array") {
+        if depth >= MAX_ITEM_DEPTH || schema.get("prefixItems").is_some() {
+            return false;
+        }
+        return match schema.get("items") {
+            Some(items @ Value::Object(_)) => proves_no_string(items, depth + 1),
+            _ => false,
+        };
+    }
+    true
+}
+
 fn parse_tool_call_block(
     block: &str,
     config: &Glm47ParserConfig,
@@ -1222,11 +1367,30 @@ fn parse_tool_call_block(
 
     let regex = Regex::new(&pattern)?;
 
-    for cap in regex.captures_iter(args_section) {
-        let key = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-        let raw_value = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+    // A pair header found INSIDE a captured value: `<arg_key>key</arg_key><arg_value>`, optionally preceded by a
+    // `</arg_key>` the model wrote where the value's own closer belonged. See `split_swallowed_pairs`.
+    let swallowed_header = Regex::new(&format!(
+        r"(?s)(?:{}\s*)?{}([^<]+){}\s*{}",
+        arg_key_end_escaped, arg_key_start_escaped, arg_key_end_escaped, arg_value_start_escaped
+    ))?;
+    let mut repaired_pairs = 0usize;
 
-        if !key.is_empty() {
+    for cap in regex.captures_iter(args_section) {
+        let captured_key = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let captured_value = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        if captured_key.is_empty() {
+            continue;
+        }
+        let pairs = split_swallowed_pairs(
+            captured_key,
+            captured_value,
+            &swallowed_header,
+            tools,
+            &function_name,
+        );
+        repaired_pairs += pairs.len() - 1;
+
+        for (key, raw_value) in pairs {
             // Look up the expected type from the tool's parameter schema
             let hint = resolve_argument(tools, &function_name, key, raw_value);
             let json_value = coerce_value(&hint.text, hint.schema_type);
@@ -1239,6 +1403,14 @@ fn parse_tool_call_block(
                 }
             }
         }
+    }
+    if repaired_pairs > 0 {
+        // Content-free: a count only, no key or value text.
+        warn!(
+            why = "missing_value_closer",
+            repaired_pairs,
+            "GLM-4.7 parser ended a complete argument value at an <arg_key> header that followed it (suspected missing </arg_value>)"
+        );
     }
 
     if let Some(schema) = tools
@@ -1664,6 +1836,330 @@ mod tests {
         assert_eq!(
             parse_schema_value(serde_json::json!({"type": "number"}), "\"fifty\""),
             serde_json::json!("fifty")
+        );
+    }
+
+    fn closer_tools() -> Vec<ToolDefinition> {
+        vec![ToolDefinition {
+            name: "t".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "todos": {"type": "array", "items": {"type": "object"}},
+                    "count": {"type": "integer"},
+                    "flag": {"type": "boolean"},
+                    "note": {"type": "string"},
+                    "body": {"type": "string"},
+                    "opts": {"type": "object"}
+                },
+                "required": ["todos"]
+            })),
+            strict: None,
+        }]
+    }
+
+    fn closer_parse(wire: &str) -> Value {
+        let (calls, _) =
+            try_tool_call_parse_glm47(wire, &get_test_config(), Some(&closer_tools())).unwrap();
+        assert_eq!(calls.len(), 1, "one call expected for {wire}");
+        serde_json::from_str(&calls[0].function.arguments).unwrap()
+    }
+
+    #[test]
+    fn missing_value_closer_splits_the_swallowed_pair() {
+        // The closing </arg_value> of `todos` is missing: without the repair `todos` holds the markup
+        // and `opts` is lost.
+        let wire = r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[{"a":1}]<arg_key>opts</arg_key><arg_value>{"x":1}</arg_value></tool_call>"#;
+        assert_eq!(
+            closer_parse(wire),
+            serde_json::json!({"todos": [{"a": 1}], "opts": {"x": 1}})
+        );
+        // </arg_key> written where </arg_value> belonged, with and without whitespace around it.
+        for gap in ["", "\n", " \n  "] {
+            let wire = format!(
+                r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[{{"a":1}}]</arg_key>{gap}<arg_key>opts</arg_key>{gap}<arg_value>{{"x":1}}</arg_value></tool_call>"#
+            );
+            assert_eq!(
+                closer_parse(&wire),
+                serde_json::json!({"todos": [{"a": 1}], "opts": {"x": 1}}),
+                "gap={gap:?}"
+            );
+        }
+        // Scalars: integer and boolean values that swallowed the next pair.
+        let wire = r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[]</arg_value><arg_key>count</arg_key><arg_value>5<arg_key>note</arg_key><arg_value>hi</arg_value></tool_call>"#;
+        assert_eq!(
+            closer_parse(wire),
+            serde_json::json!({"todos": [], "count": 5, "note": "hi"})
+        );
+        let wire = r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[]</arg_value><arg_key>flag</arg_key><arg_value>true<arg_key>count</arg_key><arg_value>7</arg_value></tool_call>"#;
+        assert_eq!(
+            closer_parse(wire),
+            serde_json::json!({"todos": [], "flag": true, "count": 7})
+        );
+        // Two closers missing in a row: three pairs come back out of one captured value.
+        let wire = r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[{"a":1}]<arg_key>count</arg_key><arg_value>3<arg_key>opts</arg_key><arg_value>{}</arg_value></tool_call>"#;
+        assert_eq!(
+            closer_parse(wire),
+            serde_json::json!({"todos": [{"a": 1}], "count": 3, "opts": {}})
+        );
+        // The swallowed pair is a string parameter: the non-string value before it still ends at the header.
+        let wire = r#"<tool_call>t<arg_key>opts</arg_key><arg_value>{"x":1}<arg_key>body</arg_key><arg_value>text with <b>tags</b></arg_value><arg_key>todos</arg_key><arg_value>[]</arg_value></tool_call>"#;
+        assert_eq!(
+            closer_parse(wire),
+            serde_json::json!({"opts": {"x": 1}, "body": "text with <b>tags</b>", "todos": []})
+        );
+        // The swallowed key is also set elsewhere: the later text wins, as for any repeated key.
+        let wire = r#"<tool_call>t<arg_key>count</arg_key><arg_value>1</arg_value><arg_key>todos</arg_key><arg_value>[]<arg_key>count</arg_key><arg_value>2</arg_value></tool_call>"#;
+        assert_eq!(
+            closer_parse(wire),
+            serde_json::json!({"count": 2, "todos": []})
+        );
+        // A literal header inside a JSON string, followed by a really missing closer: only the real boundary splits.
+        let wire = r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[{"s":"doc: <arg_key>count</arg_key><arg_value>2"}]<arg_key>opts</arg_key><arg_value>{}</arg_value></tool_call>"#;
+        assert_eq!(
+            closer_parse(wire),
+            serde_json::json!({"todos": [{"s": "doc: <arg_key>count</arg_key><arg_value>2"}], "opts": {}})
+        );
+        // Multi-line value, argument order kept as emitted.
+        let wire = "<tool_call>t<arg_key>opts</arg_key><arg_value>{\n  \"x\": 1\n}\n<arg_key>todos</arg_key><arg_value>[\n{\"a\":1}\n]</arg_value></tool_call>";
+        let (calls, _) =
+            try_tool_call_parse_glm47(wire, &get_test_config(), Some(&closer_tools())).unwrap();
+        assert_eq!(
+            calls[0].function.arguments,
+            r#"{"opts":{"x":1},"todos":[{"a":1}]}"#
+        );
+    }
+
+    #[test]
+    fn values_that_may_be_literal_text_are_untouched_by_the_closer_repair() {
+        // Plain well-formed call.
+        let wire = r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[{"a":1}]</arg_value><arg_key>opts</arg_key><arg_value>{"x":1}</arg_value></tool_call>"#;
+        assert_eq!(
+            closer_parse(wire),
+            serde_json::json!({"todos": [{"a": 1}], "opts": {"x": 1}})
+        );
+        // Well-formed JSON whose own string holds a header: kept whole.
+        let wire = r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[{"a":"<arg_key>opts</arg_key><arg_value>"}]</arg_value></tool_call>"#;
+        assert_eq!(
+            closer_parse(wire),
+            serde_json::json!({"todos": [{"a": "<arg_key>opts</arg_key><arg_value>"}]})
+        );
+        // A properly closed STRING argument that quotes a header for a declared, absent parameter: it is the
+        // caller's text. No `count` argument may be invented from it.
+        let wire = r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[]</arg_value><arg_key>body</arg_key><arg_value>doc: <arg_key>count</arg_key><arg_value>2</arg_value></tool_call>"#;
+        assert_eq!(
+            closer_parse(wire),
+            serde_json::json!({"todos": [], "body": "doc: <arg_key>count</arg_key><arg_value>2"})
+        );
+        // The same for a JSON-looking string argument.
+        let wire = r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[]</arg_value><arg_key>body</arg_key><arg_value>{"k":1}<arg_key>count</arg_key><arg_value>2</arg_value></tool_call>"#;
+        assert_eq!(
+            closer_parse(wire),
+            serde_json::json!({"todos": [], "body": "{\"k\":1}<arg_key>count</arg_key><arg_value>2"})
+        );
+        // An unfinished non-string value before the header is not a boundary (nothing complete to keep).
+        let wire = r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[{"a":1<arg_key>opts</arg_key><arg_value>{"x":1}</arg_value></tool_call>"#;
+        let arguments = closer_parse(wire);
+        assert!(arguments.get("opts").is_none());
+        assert!(
+            arguments["todos"]
+                .to_string()
+                .contains("<arg_key>opts</arg_key>")
+        );
+    }
+
+    #[test]
+    fn closer_repair_only_where_the_schema_excludes_strings() {
+        let parse_with = |wire: &str, parameters: Option<Value>| {
+            let tools = vec![ToolDefinition {
+                name: "t".into(),
+                parameters,
+                strict: None,
+            }];
+            let (calls, _) =
+                try_tool_call_parse_glm47(wire, &get_test_config(), Some(&tools)).unwrap();
+            serde_json::from_str::<Value>(&calls[0].function.arguments).unwrap()
+        };
+        let kept = |arguments: &Value| {
+            arguments.get("w").is_none()
+                && arguments["v"].to_string().contains("<arg_key>w</arg_key>")
+        };
+        let root = |v: Value| {
+            serde_json::json!({
+                "type": "object", "$defs": {"L": {"type": "object"}, "S": {"type": "string"}},
+                "properties": {"v": v, "w": {"type": "integer"}}
+            })
+        };
+
+        // An object-shaped value.
+        let wire = r#"<tool_call>t<arg_key>v</arg_key><arg_value>{}<arg_key>w</arg_key><arg_value>2</arg_value></tool_call>"#;
+        // Split: `type` leaves no room for a string.
+        for v in [
+            serde_json::json!({"type": "object"}),
+            serde_json::json!({"type": ["object", "null"]}),
+            serde_json::json!({"type": "object", "not": {"required": ["zzz"]}}),
+        ] {
+            assert_eq!(
+                parse_with(wire, Some(root(v.clone()))),
+                serde_json::json!({"v": {}, "w": 2}),
+                "schema {v}"
+            );
+        }
+        // Kept whole: a string is, or cannot be proven not to be, a valid value.
+        for v in [
+            serde_json::json!({"type": "string"}),
+            serde_json::json!({"type": ["object", "string"]}),
+            serde_json::json!({}),
+            serde_json::json!(true),
+            serde_json::json!({"$ref": "#/$defs/L"}),
+            serde_json::json!({"anyOf": [{"type": "object"}, {"type": "null"}]}),
+            serde_json::json!({"anyOf": [{"type": "object"}, {"type": "string"}]}),
+            // These admit a non-empty string although a type hint would say "no string".
+            serde_json::json!({"not": {"type": "string", "maxLength": 0}}),
+            serde_json::json!({"if": {"type": "string", "maxLength": 0}, "then": {"type": "array"}, "else": {}}),
+            // In draft-07 a $ref makes the sibling `type` inert; the referenced schema is a string.
+            serde_json::json!({"$ref": "#/$defs/S", "type": "object"}),
+            // Malformed `type` lists prove nothing.
+            serde_json::json!({"type": ["object", "object"]}),
+            serde_json::json!({"type": ["object", "thing"]}),
+            serde_json::json!({"type": ["object", 3]}),
+            // The prefix `{}` is not of the declared type.
+            serde_json::json!({"type": "integer"}),
+        ] {
+            let arguments = parse_with(wire, Some(root(v.clone())));
+            assert!(kept(&arguments), "schema {v} gave {arguments}");
+        }
+        // Kept whole: the parameter is declared only inside a root alternative, so one branch leaves it free.
+        let arguments = parse_with(
+            wire,
+            Some(serde_json::json!({"oneOf": [{"properties": {"v": {"type": "object"}}}, {}]})),
+        );
+        assert!(kept(&arguments), "root oneOf gave {arguments}");
+        // Kept whole: a $ref at the root (draft-07: the root's own `properties` are then inert).
+        let arguments = parse_with(
+            wire,
+            Some(serde_json::json!({
+                "$ref": "#/definitions/R", "definitions": {"R": {}},
+                "properties": {"v": {"type": "object"}, "w": {"type": "integer"}}
+            })),
+        );
+        assert!(kept(&arguments), "root $ref gave {arguments}");
+        // Kept whole: undeclared parameter, no parameters schema, no tools at all.
+        assert!(kept(&parse_with(
+            wire,
+            Some(serde_json::json!({"type": "object", "properties": {"w": {"type": "integer"}}}))
+        )));
+        assert!(kept(&parse_with(wire, None)));
+        let (calls, _) = try_tool_call_parse_glm47(wire, &get_test_config(), None).unwrap();
+        assert!(kept(
+            &serde_json::from_str::<Value>(&calls[0].function.arguments).unwrap()
+        ));
+        // A value explicitly set earlier is not overwritten from text that stays whole.
+        let earlier = r#"<tool_call>t<arg_key>w</arg_key><arg_value>1</arg_value><arg_key>v</arg_key><arg_value>{}<arg_key>w</arg_key><arg_value>2</arg_value></tool_call>"#;
+        for v in [
+            serde_json::json!({"not": {"type": "string", "maxLength": 0}}),
+            serde_json::json!({"$ref": "#/$defs/S", "type": "object"}),
+        ] {
+            let arguments = parse_with(earlier, Some(root(v.clone())));
+            assert_eq!(arguments["w"], serde_json::json!(1), "schema {v}");
+        }
+
+        // An array-shaped value: the parser's fallback turns unparsable array text into an array of strings, so
+        // the split is safe only when the items cannot be strings either.
+        let wire = r#"<tool_call>t<arg_key>v</arg_key><arg_value>[1]<arg_key>w</arg_key><arg_value>2</arg_value></tool_call>"#;
+        assert_eq!(
+            parse_with(
+                wire,
+                Some(root(
+                    serde_json::json!({"type": "array", "items": {"type": "integer"}})
+                ))
+            ),
+            serde_json::json!({"v": [1], "w": 2})
+        );
+        let nested = r#"<tool_call>t<arg_key>v</arg_key><arg_value>[[{}]]<arg_key>w</arg_key><arg_value>2</arg_value></tool_call>"#;
+        assert_eq!(
+            parse_with(
+                nested,
+                Some(root(
+                    serde_json::json!({"type": "array", "items": {"type": "array", "items": {"type": "object"}}})
+                ))
+            ),
+            serde_json::json!({"v": [[{}]], "w": 2})
+        );
+        for v in [
+            serde_json::json!({"type": "array"}),
+            serde_json::json!({"type": "array", "items": {"type": "string"}}),
+            serde_json::json!({"type": "array", "items": {}}),
+            serde_json::json!({"type": "array", "items": true}),
+            serde_json::json!({"type": "array", "items": {"type": ["integer", "string"]}}),
+            serde_json::json!({"type": "array", "items": [{"type": "integer"}]}),
+            serde_json::json!({"type": "array", "prefixItems": [{"type": "integer"}], "items": {"type": "integer"}}),
+            // A $ref on the items makes their sibling `type` inert in draft-07.
+            serde_json::json!({"type": "array", "items": {"$ref": "#/$defs/S", "type": "integer"}}),
+        ] {
+            let arguments = parse_with(wire, Some(root(v.clone())));
+            assert!(kept(&arguments), "schema {v} gave {arguments}");
+        }
+        // With string items the unsplit text is already a schema-valid value and must stay as it is.
+        assert_eq!(
+            parse_with(
+                wire,
+                Some(root(
+                    serde_json::json!({"type": "array", "items": {"type": "string"}})
+                ))
+            ),
+            serde_json::json!({"v": ["[1]<arg_key>w</arg_key><arg_value>2"]})
+        );
+
+        // Number types: an integer parameter does not take a fractional prefix; a number parameter takes both.
+        let frac = r#"<tool_call>t<arg_key>v</arg_key><arg_value>1.5<arg_key>w</arg_key><arg_value>2</arg_value></tool_call>"#;
+        assert!(kept(&parse_with(
+            frac,
+            Some(root(serde_json::json!({"type": "integer"})))
+        )));
+        assert_eq!(
+            parse_with(frac, Some(root(serde_json::json!({"type": "number"})))),
+            serde_json::json!({"v": 1.5, "w": 2})
+        );
+        // Boolean and nullable parameters.
+        let flag = r#"<tool_call>t<arg_key>v</arg_key><arg_value>false<arg_key>w</arg_key><arg_value>2</arg_value></tool_call>"#;
+        assert_eq!(
+            parse_with(flag, Some(root(serde_json::json!({"type": "boolean"})))),
+            serde_json::json!({"v": false, "w": 2})
+        );
+        let null = r#"<tool_call>t<arg_key>v</arg_key><arg_value>null<arg_key>w</arg_key><arg_value>2</arg_value></tool_call>"#;
+        assert_eq!(
+            parse_with(
+                null,
+                Some(root(serde_json::json!({"type": ["integer", "null"]})))
+            ),
+            serde_json::json!({"v": null, "w": 2})
+        );
+
+        // An incomplete header (no <arg_value> after it) is never a split point.
+        let wire = r#"<tool_call>t<arg_key>todos</arg_key><arg_value>[{"a":1}]<arg_key>opts</arg_key>{"x":1}</arg_value></tool_call>"#;
+        let arguments = closer_parse(wire);
+        assert!(
+            arguments["todos"]
+                .to_string()
+                .contains("<arg_key>opts</arg_key>")
+        );
+        assert!(arguments.get("opts").is_none());
+        // A nullable required key that only appears as literal text in a string is still filled with null.
+        let tools = vec![ToolDefinition {
+            name: "t".into(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"body": {"type": "string"}, "limit": {"type": ["integer", "null"]}},
+                "required": ["body", "limit"]
+            })),
+            strict: None,
+        }];
+        let wire = r#"<tool_call>t<arg_key>body</arg_key><arg_value>see <arg_key>limit</arg_key><arg_value>5</arg_value></tool_call>"#;
+        let (calls, _) = try_tool_call_parse_glm47(wire, &get_test_config(), Some(&tools)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].function.arguments).unwrap(),
+            serde_json::json!({"body": "see <arg_key>limit</arg_key><arg_value>5", "limit": null})
         );
     }
 
